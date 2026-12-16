@@ -21,6 +21,15 @@
  * clip exported at one loop's length plays round without a seam.
  */
 
+import {
+  createContext,
+  createQuad,
+  drawQuad,
+  fitViewport,
+  linkProgram,
+  loseContext,
+} from "@/lib/gl";
+
 /** One loop at the normal speed, in seconds. */
 export const LOOP_SECONDS = 12;
 
@@ -129,13 +138,6 @@ export function flowTurns(index: number, pace: number): { kx: number; ky: number
     ky: ((index + 1) % 3 === 0 ? 2 : 1) * pace,
   };
 }
-
-const VERTEX = `#version 300 es
-in vec2 a_position;
-void main() {
-  gl_Position = vec4(a_position, 0.0, 1.0);
-}
-`;
 
 /*
  * One program for both kinds, branching on a uniform. A uniform branch costs
@@ -309,37 +311,20 @@ export interface ShaderRenderer {
 }
 
 /**
- * A renderer bound to one canvas, or null where WebGL2 is not available.
- *
- * `preserveDrawingBuffer` is on so a frame can be copied out with `drawImage`
- * after the draw has returned, which is how the swatches, the still export and
- * the encode read it.
+ * A renderer bound to one canvas, or null where WebGL2 is not available. The
+ * context, the program and the quad come from `lib/gl.ts`, which the studio's
+ * effect renderer shares.
  */
 export function createShaderRenderer(
   canvas: HTMLCanvasElement | OffscreenCanvas,
 ): ShaderRenderer | null {
-  const gl = canvas.getContext("webgl2", {
-    alpha: false,
-    antialias: false,
-    depth: false,
-    preserveDrawingBuffer: true,
-    premultipliedAlpha: false,
-  }) as WebGL2RenderingContext | null;
+  const gl = createContext(canvas);
   if (!gl) return null;
 
-  const program = link(gl);
+  const program = linkProgram(gl, FRAGMENT);
   if (!program) return null;
 
-  const buffer = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-  gl.bufferData(
-    gl.ARRAY_BUFFER,
-    new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]),
-    gl.STATIC_DRAW,
-  );
-  const position = gl.getAttribLocation(program, "a_position");
-  gl.enableVertexAttribArray(position);
-  gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
+  const buffer = createQuad(gl);
   gl.useProgram(program);
 
   const at = (name: string) => gl.getUniformLocation(program, name);
@@ -367,11 +352,7 @@ export function createShaderRenderer(
   return {
     canvas,
     draw(field, phase, width, height) {
-      const w = Math.max(1, Math.round(width));
-      const h = Math.max(1, Math.round(height));
-      if (canvas.width !== w) canvas.width = w;
-      if (canvas.height !== h) canvas.height = h;
-      gl.viewport(0, 0, w, h);
+      const { width: w, height: h } = fitViewport(gl, width, height);
 
       const colors = field.colors.slice(0, MAX_SHADER_COLORS);
       palette.fill(0);
@@ -399,43 +380,14 @@ export function createShaderRenderer(
         gl.uniform1i(u.iterations, field.iterations);
       }
 
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      drawQuad(gl);
     },
     dispose() {
       gl.deleteBuffer(buffer);
       gl.deleteProgram(program);
-      gl.getExtension("WEBGL_lose_context")?.loseContext();
+      loseContext(gl);
     },
   };
-}
-
-function link(gl: WebGL2RenderingContext): WebGLProgram | null {
-  const compile = (type: number, source: string) => {
-    const shader = gl.createShader(type);
-    if (!shader) return null;
-    gl.shaderSource(shader, source);
-    gl.compileShader(shader);
-    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-      console.error(gl.getShaderInfoLog(shader));
-      return null;
-    }
-    return shader;
-  };
-  const vertex = compile(gl.VERTEX_SHADER, VERTEX);
-  const fragment = compile(gl.FRAGMENT_SHADER, FRAGMENT);
-  if (!vertex || !fragment) return null;
-
-  const program = gl.createProgram();
-  gl.attachShader(program, vertex);
-  gl.attachShader(program, fragment);
-  gl.linkProgram(program);
-  gl.deleteShader(vertex);
-  gl.deleteShader(fragment);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-    console.error(gl.getProgramInfoLog(program));
-    return null;
-  }
-  return program;
 }
 
 let supported: boolean | null = null;
