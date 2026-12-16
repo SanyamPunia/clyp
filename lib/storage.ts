@@ -28,6 +28,7 @@ const MOTION_KEY = "motion";
 const MARKS_KEY = "marks";
 const STYLE_KEY = "clyp:style";
 const LOOKS_KEY = "clyp:looks";
+const STUDIO_KEY = "clyp:studio";
 
 function openDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -248,5 +249,27 @@ export function writeStyle(style: StyleOptions): void {
     localStorage.setItem(STYLE_KEY, JSON.stringify(style));
   } catch {
     // Nothing to do. The editor works, the next reload just starts fresh.
+  }
+}
+
+/**
+ * The studio's last settings, beside the editor's style and in the same way:
+ * a few hundred bytes, read back through the caller's own sanitizer, since an
+ * older build may have written a shape this one does not know.
+ */
+export function readStudio(): unknown {
+  try {
+    const raw = localStorage.getItem(STUDIO_KEY);
+    return raw ? (JSON.parse(raw) as unknown) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeStudio(settings: unknown): void {
+  try {
+    localStorage.setItem(STUDIO_KEY, JSON.stringify(settings));
+  } catch {
+    // Nothing to do. The studio works, the next visit starts from defaults.
   }
 }
