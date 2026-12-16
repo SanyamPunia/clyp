@@ -33,11 +33,14 @@ eslint-plugin-react that throws on ESLint 10.
 
 ```
 app/          routes, root layout, providers, the one stylesheet
+app/studio    the studio's route
 components/   feature components (canvas, controls, drop zone, upload card,
               trim bar, marks, device frame, handle badge)
+components/studio  the studio's UI, with its hooks beside it as use-*.ts
 components/ui shared primitives, shadcn-generated or hand-added
 e2e/          browser specs and their fixtures
 lib/          pure modules, no React, and their specs beside them
+lib/effects   the studio's effects, one file each, and their registry
 public/platforms  platform logos from svgl (svgl.app), one SVG per platform
 types/        shared types
 ```
@@ -105,8 +108,11 @@ The exceptions are all inside the exported artwork rather than app chrome:
 the title bar and browser bar in `window-navbar.tsx`, the caption's text
 colours in `clyp.tsx`, the gradient hexes in `lib/gradients.ts`, the mark
 colours in `lib/marks.ts`, the ring in `lib/ripples.ts`, the device in
-`device-frame.tsx` and the pill in `handle-badge.tsx`. None of them follows the
-app theme, because the exported PNG has no theme. The template guides in
+`device-frame.tsx`, the pill in `handle-badge.tsx`, the studio's palettes in
+`lib/effects/palettes.ts` and the studio's sample in `lib/studio-sample.ts`.
+None of them follows the app theme, because the exported PNG has no theme.
+The palette bar paints each preset's own hexes inline for the same reason:
+the strip is the palette, not chrome. The template guides in
 `clyp.tsx` carry fixed colours for the zoom marker's reason: they sit over
 arbitrary artwork.
 
@@ -2150,6 +2156,144 @@ to add it here.
   in, and a header added only to hold it would give a reset more prominence
   than the controls it undoes.
 
+## Studio
+
+`/studio` is a second product on the same engine: a real-time effects studio.
+A reader drops an image or a clip, picks an effect, tunes it with sliders that
+redraw on the next frame, and exports a PNG or an MP4. The first release has
+four effects (dither, halftone, ASCII, knit), palettes, before and after,
+undo, PNG and MP4 export, and share links. Layers, keyframes, a CSS or React
+export and a gallery are not in it.
+
+`app/studio/page.tsx` is the route and `components/studio/studio.tsx` its one
+top-level component. The editor's code is untouched apart from the shared
+engine change below, and its behaviour does not change.
+
+### One GL foundation, two renderers
+
+`lib/gl.ts` holds the WebGL2 plumbing: the context options, compile and link
+(which logs the driver's message on failure), the full-screen quad and the
+viewport. `createShaderRenderer` in `lib/shader.ts` draws the backgrounds
+through it with its public API unchanged, and `createEffectRenderer` in
+`lib/effect-renderer.ts` draws the effects through it. Do not add a second set
+of GL helpers.
+
+- **The background renderer draws behind the picture. The effect renderer
+  draws from it.** The picture, or a video's current frame, is uploaded as a
+  texture with `setSource`, and `draw` runs one effect over it.
+- **The position attribute is bound to location 0 before linking**, so one
+  quad serves every program on a context. This replaced a per-program
+  `getAttribLocation` in the background renderer, which drew the same pixels:
+  the 75 browser specs pass before and after.
+- **One program per effect, compiled on first use and kept on the renderer.**
+- **The source carries mipmaps.** `sampleAt` in the shared prelude reads a
+  cell at the mip level of the cell's size in source texels, so a cell's colour
+  is its area's mean. A centre sample shimmers on a video and throws away most
+  of a large photo. This is why the source is not `NEAREST`.
+- **The live canvas, the picker's thumbnails, a PNG and the worker's encode
+  all draw through `createEffectRenderer`.** The thumbnails share one context
+  through `sharedEffectRenderer`, for the swatches' reason.
+
+### Sizes are in reference units
+
+Every size in an effect, a dither's pixel, a halftone's cell, a stitch, is in
+thousandths of the picture's longer edge (`REFERENCE_EDGE`, `unitFor`). In
+output pixels the preview, which draws at screen size capped at 1280px, and a
+2x export would be three different pictures. In reference units the cell grid
+is the same fraction of the picture at every size, so the preview is the file.
+
+### Effects are data
+
+`lib/effects/index.ts` is the registry. Each effect file exports one `Effect`:
+its defaults, its controls, its fragment shader, and `uniforms`, a pure
+function of the params. The studio renders the controls from that data
+through the editor's own `SliderRow`, `ChoiceRow`, `ToggleRow` and `TextRow`,
+so adding an effect is one file and one line in the registry.
+
+- **`sanitizeParams` is the one way in from anywhere untrusted.** Numbers are
+  clamped into range and snapped to their step, a choice is one of its
+  options, and an undeclared key is dropped. A share link and stored settings
+  both go through it, and it never throws.
+- **A control can apply only while another param holds one value** (`when`).
+  It is shown disabled rather than hidden, so the panel does not jump.
+- **Every effect reads the palette dark to light.** `packPalette` sorts by
+  luminance whatever order the colours were picked in. A dither steps through
+  the ramp, a halftone inks the darkest on the lightest, an ASCII grid draws
+  on the darkest, and a knit snaps each stitch to the nearest colour.
+- **Dither** is ordered Bayer at 4x4 or 8x8. `bayer` builds the matrix by its
+  recursive definition, and a threshold is the rank plus a half over the cell
+  count, so a tone that lands on a palette step stays on it.
+- **Halftone** sizes a dot by area: the radius goes with the square root of
+  the darkness. Its edge is softened over one output pixel in the cell's own
+  units rather than by `fwidth`, which is noisy where two cells meet. It
+  shares no code with the halftone background family that was taken out.
+- **ASCII** samples a glyph atlas, drawn once per character set into an
+  `OffscreenCanvas` in generic `monospace`. Generic, because the worker
+  draws its own atlas and a named face may resolve differently there. A cell
+  is 0.6 as wide as it is tall. `glyphIndex` and `rampOf` are the mapping, and
+  a custom set with nothing typed falls back to the standard one.
+- **Knit** draws two leaning ovals a stitch, taller than their row so the rows
+  interlock, and draws the row below, this row and the row above in turn.
+
+### State, undo and persistence
+
+`StudioSettings` in `lib/studio-settings.ts` is the whole state worth keeping:
+the active effect, every effect's params, the palette and the output options.
+Every effect's params are held, so switching away and back finds them as they
+were. The palette is shared across effects.
+
+- **Undo is the editor's `use-edit-history.ts`, watching the settings.** A
+  slider drag settles into one entry. Two edits inside one settle window are
+  one entry, which the browser spec waits out.
+- **A palette colour is edited in a popover anchored to its swatch**, through
+  `react-colorful` and a hex field. Not a native `<input type="color">`: on
+  macOS that opens the system colour panel, a separate window the page
+  cannot place, which lands in the top left of the screen. `Popover` in
+  `components/ui/popover.tsx` is the Radix primitive it sits in.
+- **The settings are stored in localStorage under `clyp:studio`** and read
+  back through `sanitizeSettings`. The picture is not stored in this release.
+- **The picture is not part of the state.** Before anything is dropped, the
+  canvas shows a sample painted by `lib/studio-sample.ts`. It is drawn rather
+  than shipped as a file, since a photograph needs a licence and weighs
+  hundreds of kilobytes.
+
+### Share links
+
+`lib/studio-link.ts` writes the settings into the hash as base64url JSON under
+`s`, versioned by `v`. The hash rather than the query, so the settings never
+reach a server log. A link carries the active effect's params only, which keeps
+it short, and the rest come back as defaults. It never carries the picture.
+
+- **A link wins over stored settings, and is then taken off the address bar**,
+  so a reload after a change keeps the change rather than reapplying the link.
+- **A bad or old link reads as the defaults for what it got wrong**, through
+  `sanitizeSettings`. `lib/studio-link.test.ts` covers a truncated payload, an
+  unknown effect, out-of-range values and a link from a later build.
+
+### Export
+
+- **A PNG is one draw on a renderer of its own** at the picture's size times
+  the scale, through `renderStill` in `lib/effect-export.ts`. The live canvas
+  is never resized under the reader. Copy is the same still on the clipboard.
+- **An MP4 runs in a worker**, `lib/effect-render.worker.ts`, spawned by
+  `exportEffectClip`. `renderEffectClip` uses the editor's `openOutput`,
+  `refusal` and `streamClipAudio` from `lib/video-render.ts` and the same
+  mediabunny decoder, so there is one way a frame is decoded and one way a
+  file is written. Each sample is drawn upright through `sample.draw` first,
+  which applies the track's rotation, then uploaded and drawn through the
+  effect. Terminating the worker is the cancel.
+- **There is no size estimate.** The editor's estimates were fitted to
+  measured exports, and an effect's output compresses nothing like a styled
+  screenshot. Measure real studio exports before adding one.
+- **Before and after is held, never toggled**: B from anywhere on the page, or
+  a press and hold on Original. It draws the source through the same renderer.
+
+Verified through the browser suite, `e2e/studio.spec.ts`: a dither of the
+480x300 fixture at 2x writes a 960x600 PNG holding exactly the palette's two
+colours, a Riso palette writes only Riso's three, a share link reopens the
+same effect, cell size and palette over the sample, and the six-colour clip
+exports at its own 6 s with no band of the source surviving a grey palette.
+
 ## Adding a control
 
 1. Add the field to `StyleOptions` in `types/screenshot.ts`.
@@ -2243,6 +2387,13 @@ over.
   enough that determinism is worth the wall clock.
 - **A spec asserts a file or a behaviour, never a screenshot.** There is no
   visual baseline to churn.
+
+`e2e/studio.spec.ts` covers the studio: every effect live on a clip, as a PNG
+and as an MP4, undo, palettes, From picture, before and after, share links,
+Copy, paste, Cancel, reduced motion and a phone's width. It pauses every
+dropped clip, as the editor's specs do: a clip left playing has the headless
+browser's software GPU drawing an effect at full frame rate, and every spec
+after it ran up to a minute slower.
 
 `e2e/features.spec.ts` covers templates, carousels, several sizes, marks,
 ripples, the handle, devices, saved looks and matching the picture. It reads
