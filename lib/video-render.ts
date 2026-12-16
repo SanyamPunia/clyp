@@ -34,6 +34,7 @@ import {
   Output,
   QUALITY_HIGH,
   VideoSampleSink,
+  type InputAudioTrack,
   canEncodeAudio,
 } from "mediabunny";
 
@@ -47,7 +48,7 @@ import {
   transitionAt,
 } from "@/lib/clip-transitions";
 import { normalized, project } from "@/lib/marks";
-import { type Piece, lengthOf, segmentsOf } from "@/lib/clip-pieces";
+import { type Piece, type Segment, lengthOf, segmentsOf } from "@/lib/clip-pieces";
 import type { MotionTrack } from "@/lib/motion";
 import { drawRipple, ripplesAt } from "@/lib/ripples";
 import { type ShaderRenderer, createShaderRenderer } from "@/lib/shader";
@@ -206,8 +207,11 @@ function backdropPainter(backdrop: Backdrop): BackdropPainter {
   };
 }
 
-/** The output canvas and the file it is encoded into, set up the same for both paths. */
-function openOutput(width: number, height: number) {
+/**
+ * The output canvas and the file it is encoded into, set up the same for every
+ * path, the studio's included.
+ */
+export function openOutput(width: number, height: number) {
   const canvas = new OffscreenCanvas(width, height);
   const ctx = canvas.getContext("2d", { alpha: false });
   if (!ctx) throw new Error("No 2D context");
@@ -552,59 +556,7 @@ async function renderClip(
     if (sound && mixed) {
       await writeMix(sound, mixed);
     } else if (sound && audioTrack) {
-      const audioSink = new AudioSampleSink(audioTrack);
-      let filled = false;
-      // The output time the next sample must start at or after. A sample is
-      // about 21ms of audio and a segment boundary falls inside one about
-      // always, so the sample straddling a join would otherwise be written
-      // twice: once at the end of one segment and again at the start of the
-      // next, at a timestamp the muxer has already passed. AAC needs its
-      // samples in order and not overlapping, so the later copy is dropped.
-      // What is lost is the tail of one sample at each join, which is well
-      // under a frame of picture.
-      let next = 0;
-
-      for (const segment of segments) {
-        for await (const sample of audioSink.samples(segment.start, segment.end)) {
-          // Written from the first real sample, since that is the first point
-          // the source's own rate and channel count are known.
-          if (!filled) {
-            filled = true;
-            const gap = Math.max(sample.timestamp - segment.start, 0);
-            for (let at = 0; at < gap; at += SILENCE_CHUNK) {
-              const quiet = silence(
-                sample,
-                at,
-                Math.min(SILENCE_CHUNK, gap - at),
-              );
-              await sound.add(quiet);
-              quiet.close();
-            }
-          }
-
-          // The same absolute-timestamp problem the video has, and the same
-          // answer. No speed here: the clip's own sound is only carried at 1x.
-          // A sample straddling the piece's start lands on it.
-          const at = segment.at + Math.max(sample.timestamp - segment.start, 0);
-
-          // Outside the clip entirely, or already covered by what a previous
-          // segment wrote. Dropped rather than faded, since a partial sample
-          // would land at a timestamp that is already behind.
-          if (at + (sample.duration || 0) <= 0 || at < next) {
-            sample.close();
-            continue;
-          }
-          if (at >= length) {
-            sample.close();
-            break;
-          }
-
-          next = at + (sample.duration || 0);
-          sample.setTimestamp(Math.max(at, 0));
-          await sound.add(sample);
-          sample.close();
-        }
-      }
+      await streamClipAudio(sound, audioTrack, segments, length);
     }
 
     await output.finalize();
@@ -629,7 +581,7 @@ async function renderClip(
  * caught this before a frame was drawn, so reaching here means the encoder
  * changed its mind between being asked and being used.
  */
-function refusal(error: unknown, width: number, height: number): unknown {
+export function refusal(error: unknown, width: number, height: number): unknown {
   if (
     error instanceof Error &&
     /not supported in this environment/i.test(error.message)
@@ -639,6 +591,71 @@ function refusal(error: unknown, width: number, height: number): unknown {
     );
   }
   return error;
+}
+
+/**
+ * The clip's own sound, streamed sample by sample into the output, each
+ * segment's samples placed on the output's clock.
+ */
+export async function streamClipAudio(
+  sound: AudioSampleSource,
+  audioTrack: InputAudioTrack,
+  segments: Segment[],
+  length: number,
+): Promise<void> {
+  const audioSink = new AudioSampleSink(audioTrack);
+  let filled = false;
+  // The output time the next sample must start at or after. A sample is
+  // about 21ms of audio and a segment boundary falls inside one about
+  // always, so the sample straddling a join would otherwise be written
+  // twice: once at the end of one segment and again at the start of the
+  // next, at a timestamp the muxer has already passed. AAC needs its
+  // samples in order and not overlapping, so the later copy is dropped.
+  // What is lost is the tail of one sample at each join, which is well
+  // under a frame of picture.
+  let next = 0;
+
+  for (const segment of segments) {
+    for await (const sample of audioSink.samples(segment.start, segment.end)) {
+      // Written from the first real sample, since that is the first point
+      // the source's own rate and channel count are known.
+      if (!filled) {
+        filled = true;
+        const gap = Math.max(sample.timestamp - segment.start, 0);
+        for (let at = 0; at < gap; at += SILENCE_CHUNK) {
+          const quiet = silence(
+            sample,
+            at,
+            Math.min(SILENCE_CHUNK, gap - at),
+          );
+          await sound.add(quiet);
+          quiet.close();
+        }
+      }
+
+      // The same absolute-timestamp problem the video has, and the same
+      // answer. No speed here: the clip's own sound is only carried at 1x.
+      // A sample straddling the piece's start lands on it.
+      const at = segment.at + Math.max(sample.timestamp - segment.start, 0);
+
+      // Outside the clip entirely, or already covered by what a previous
+      // segment wrote. Dropped rather than faded, since a partial sample
+      // would land at a timestamp that is already behind.
+      if (at + (sample.duration || 0) <= 0 || at < next) {
+        sample.close();
+        continue;
+      }
+      if (at >= length) {
+        sample.close();
+        break;
+      }
+
+      next = at + (sample.duration || 0);
+      sample.setTimestamp(Math.max(at, 0));
+      await sound.add(sample);
+      sample.close();
+    }
+  }
 }
 
 /**
